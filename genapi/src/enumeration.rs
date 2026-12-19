@@ -110,9 +110,10 @@ impl IEnumeration for EnumerationNode {
             .find(|ent| ent.symbolic() == name)
             .ok_or_else(|| {
                 GenApiError::invalid_data(
-                    format! {"no `EenumEntryNode`: `{}` not found in `{}`",
-                    name,
-                    store.name_by_id(self.node_base().id()).unwrap()}
+                    format!(
+                        "no `EenumEntryNode`: `{name}` not found in `{}`",
+                        store.name_by_id(self.node_base().id()).unwrap()
+                    )
                     .into(),
                 )
             })?
