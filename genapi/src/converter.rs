@@ -4,7 +4,7 @@
 
 use super::{
     elem_type::{DisplayNotation, FloatRepresentation, NamedValue, Slope},
-    formula::{Expr, Formula},
+    formula::{EvaluationResult, Expr, Formula},
     interface::{IFloat, INode, IncrementMode},
     node_base::{NodeAttributeBase, NodeBase, NodeElementBase},
     store::{CacheStore, NodeId, NodeStore, ValueStore},
@@ -28,7 +28,7 @@ pub struct ConverterNode {
     pub(crate) display_notation: DisplayNotation,
     pub(crate) display_precision: i64,
     pub(crate) slope: Slope,
-    pub(crate) is_linear: bool,
+    pub(crate) is_linear: Option<bool>,
 }
 
 impl ConverterNode {
@@ -89,7 +89,20 @@ impl ConverterNode {
 
     #[must_use]
     pub fn is_linear(&self) -> bool {
-        self.is_linear
+        self.is_linear.unwrap_or_default()
+    }
+
+    fn conversion(&self) -> utils::Conversion<'_, f64> {
+        utils::Conversion {
+            source: self.p_value,
+            slope: self.slope,
+            formula: &self.formula_from,
+            collector: utils::FormulaEnvCollector::new(
+                &self.p_variables,
+                &self.constants,
+                &self.expressions,
+            ),
+        }
     }
 }
 
@@ -146,33 +159,68 @@ impl IFloat for ConverterNode {
 
     fn min<T: ValueStore, U: CacheStore>(
         &self,
-        _: &mut impl Device,
-        _: &impl NodeStore,
-        _: &mut ValueCtxt<T, U>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<f64> {
-        Ok(f64::MIN)
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Min,
+                EvaluationResult::as_float,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(f64::MIN))
     }
 
     fn max<T: ValueStore, U: CacheStore>(
         &self,
-        _: &mut impl Device,
-        _: &impl NodeStore,
-        _: &mut ValueCtxt<T, U>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<f64> {
-        Ok(f64::MAX)
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Max,
+                EvaluationResult::as_float,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(f64::MAX))
     }
 
-    fn inc_mode(&self, _: &impl NodeStore) -> Option<IncrementMode> {
-        None
+    fn inc_mode(&self, store: &impl NodeStore) -> Option<IncrementMode> {
+        if self.slope == Slope::Varying
+            || !self
+                .is_linear
+                .unwrap_or_else(|| utils::is_affine(&self.formula_from, &self.expressions))
+        {
+            return None;
+        }
+        utils::inc_mode_from_nid(self.p_value, store)
     }
 
     fn inc<T: ValueStore, U: CacheStore>(
         &self,
-        _: &mut impl Device,
-        _: &impl NodeStore,
-        _: &mut ValueCtxt<T, U>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<Option<f64>> {
-        Ok(None)
+        if self.inc_mode(store).is_none() {
+            return Ok(None);
+        }
+        let Some((a, b)) = self.conversion().adjacent_values(device, store, cx)? else {
+            return Ok(None);
+        };
+        let step = match (a, b) {
+            (EvaluationResult::Integer(a), EvaluationResult::Integer(b)) => a.abs_diff(b) as f64,
+            _ => (b.as_float() - a.as_float()).abs(),
+        };
+        Ok((step.is_finite() && step > 0.0).then_some(step))
     }
 
     fn representation(&self, _: &impl NodeStore) -> FloatRepresentation {
@@ -247,5 +295,262 @@ impl IFloat for ConverterNode {
         Ok(self.elem_base.is_writable(device, store, cx)?
             && utils::is_nid_writable(self.p_value, device, store, cx)?
             && collector.is_readable(device, store, cx)?) // Collector is needed to be readable to write a value.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        builder::GenApiBuilder,
+        interface::IncrementMode,
+        prelude::{IFloat, IInteger},
+        store::{DefaultCacheStore, DefaultNodeStore, DefaultValueStore, NodeStore},
+        Device, ValueCtxt,
+    };
+
+    struct DummyDevice;
+
+    impl Device for DummyDevice {
+        fn read_mem(
+            &mut self,
+            _: i64,
+            _: &mut [u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unreachable!()
+        }
+
+        fn write_mem(
+            &mut self,
+            _: i64,
+            _: &[u8],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unreachable!()
+        }
+    }
+
+    fn build(
+        nodes: &str,
+    ) -> (
+        DefaultNodeStore,
+        ValueCtxt<DefaultValueStore, DefaultCacheStore>,
+    ) {
+        let xml = format!(
+            r#"
+        <RegisterDescription
+          ModelName="CameleonModel"
+          VendorName="CameleonVendor"
+          StandardNameSpace="None"
+          SchemaMajorVersion="1"
+          SchemaMinorVersion="1"
+          SchemaSubMinorVersion="0"
+          MajorVersion="1"
+          MinorVersion="0"
+          SubMinorVersion="0"
+          ProductGuid="01234567-0123-0123-0123-0123456789ab"
+          VersionGuid="76543210-3210-3210-3210-ba9876543210"
+          xmlns="http://www.genicam.org/GenApi/Version_1_0">
+
+            <Category Name="Root" NameSpace="Standard">
+                <pFeature>Converted</pFeature>
+            </Category>
+
+            {nodes}
+        </RegisterDescription>"#
+        );
+        let builder: GenApiBuilder = GenApiBuilder::default();
+        let (_, store, cx) = builder.build(&xml).unwrap();
+        (store, cx)
+    }
+
+    const RAW: &str = r#"
+        <Integer Name="Raw">
+            <Value>10</Value><Min>10</Min><Max>20</Max><Inc>2</Inc>
+        </Integer>"#;
+
+    #[test]
+    fn converted_float_alias_inherits_integer_limits() {
+        let (store, mut cx) = build(&format!(
+            r#"
+            {RAW}
+            <Integer Name="Scale"><Value>3</Value></Integer>
+            <Float Name="Alias"><pValue>Raw</pValue></Float>
+            <Converter Name="Converted">
+                <pVariable Name="Scale">Scale</pVariable>
+                <FormulaTo>(FROM - 5) / Scale</FormulaTo>
+                <FormulaFrom>TO * Scale + 5</FormulaFrom>
+                <pValue>Alias</pValue>
+            </Converter>"#
+        ));
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_ifloat_kind(&store)
+            .unwrap();
+        assert_eq!(node.min(&mut DummyDevice, &store, &mut cx).unwrap(), 35.0);
+        assert_eq!(node.max(&mut DummyDevice, &store, &mut cx).unwrap(), 65.0);
+        assert_eq!(
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(6.0)
+        );
+        assert!(matches!(
+            node.inc_mode(&store),
+            Some(IncrementMode::FixedIncrement)
+        ));
+    }
+
+    #[test]
+    fn integer_bounds_follow_the_slope() {
+        for (formula, slope, min, max) in [
+            ("TO * 3 + 5", "Increasing", 35, 65),
+            ("5 - TO * 3", "Decreasing", -55, -25),
+            ("5 - TO * 3", "Automatic", -55, -25),
+        ] {
+            let (store, mut cx) = build(&format!(
+                r#"
+                {RAW}
+                <IntConverter Name="Converted">
+                    <FormulaTo>FROM</FormulaTo><FormulaFrom>{formula}</FormulaFrom>
+                    <pValue>Raw</pValue><Slope>{slope}</Slope>
+                </IntConverter>"#
+            ));
+            let node = store
+                .id_by_name("Converted")
+                .unwrap()
+                .expect_iinteger_kind(&store)
+                .unwrap();
+            assert_eq!(node.min(&mut DummyDevice, &store, &mut cx).unwrap(), min);
+            assert_eq!(node.max(&mut DummyDevice, &store, &mut cx).unwrap(), max);
+            assert_eq!(
+                node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+                Some(6)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_float_limits_override_the_source() {
+        let (store, mut cx) = build(&format!(
+            r#"
+            {RAW}
+            <Float Name="Alias">
+                <pValue>Raw</pValue><Min>12</Min><Max>16</Max><Inc>4</Inc>
+            </Float>
+            <Converter Name="Converted">
+                <FormulaTo>20 - FROM</FormulaTo><FormulaFrom>20 - TO</FormulaFrom>
+                <pValue>Alias</pValue>
+            </Converter>"#
+        ));
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_ifloat_kind(&store)
+            .unwrap();
+        assert_eq!(node.min(&mut DummyDevice, &store, &mut cx).unwrap(), 4.0);
+        assert_eq!(node.max(&mut DummyDevice, &store, &mut cx).unwrap(), 8.0);
+        assert_eq!(
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(4.0)
+        );
+    }
+
+    #[test]
+    fn integer_conversion_preserves_fractional_input_steps() {
+        let (store, mut cx) = build(
+            r#"
+            <Float Name="Raw">
+                <Value>1.5</Value><Min>1.5</Min><Max>4.5</Max><Inc>0.5</Inc>
+            </Float>
+            <IntConverter Name="Converted">
+                <FormulaTo>FROM / 2</FormulaTo><FormulaFrom>TO * 2</FormulaFrom>
+                <pValue>Raw</pValue>
+            </IntConverter>"#,
+        );
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_iinteger_kind(&store)
+            .unwrap();
+        assert_eq!(
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn unbounded_integer_can_be_negated() {
+        let (store, mut cx) = build(
+            r#"
+            <Integer Name="Raw"><Value>10</Value></Integer>
+            <IntConverter Name="Converted">
+                <FormulaTo>-FROM</FormulaTo><FormulaFrom>-TO</FormulaFrom>
+                <pValue>Raw</pValue>
+            </IntConverter>"#,
+        );
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_iinteger_kind(&store)
+            .unwrap();
+        assert_eq!(
+            node.max(&mut DummyDevice, &store, &mut cx).unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn no_fixed_step_for_nonlinear_conversions_or_continuous_sources() {
+        for (formula, source, linear) in [
+            ("TO * TO", "Raw", ""),
+            ("TO", "Raw", "<IsLinear>No</IsLinear>"),
+            ("TO", "Continuous", "<IsLinear>Yes</IsLinear>"),
+        ] {
+            let (store, mut cx) = build(&format!(
+                r#"
+                {RAW}
+                <Float Name="Continuous"><Value>1.0</Value></Float>
+                <Converter Name="Converted">
+                    <FormulaTo>FROM</FormulaTo><FormulaFrom>{formula}</FormulaFrom>
+                    <pValue>{source}</pValue>{linear}
+                </Converter>"#
+            ));
+            let node = store
+                .id_by_name("Converted")
+                .unwrap()
+                .expect_ifloat_kind(&store)
+                .unwrap();
+            assert!(node.inc_mode(&store).is_none());
+            assert_eq!(node.inc(&mut DummyDevice, &store, &mut cx).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn no_fixed_step_for_a_varying_slope() {
+        let (store, mut cx) = build(&format!(
+            r#"
+            {RAW}
+            <Converter Name="Converted">
+                <FormulaTo>FROM</FormulaTo><FormulaFrom>(TO - 15) * (TO - 15)</FormulaFrom>
+                <pValue>Raw</pValue><Slope>Varying</Slope>
+            </Converter>"#
+        ));
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_ifloat_kind(&store)
+            .unwrap();
+        assert_eq!(
+            node.min(&mut DummyDevice, &store, &mut cx).unwrap(),
+            f64::MIN
+        );
+        assert_eq!(
+            node.max(&mut DummyDevice, &store, &mut cx).unwrap(),
+            f64::MAX
+        );
+        assert_eq!(node.inc(&mut DummyDevice, &store, &mut cx).unwrap(), None);
+        assert!(node.inc_mode(&store).is_none());
     }
 }

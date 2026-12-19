@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::convert::TryFrom;
+
 use super::{
     elem_type::{IntegerRepresentation, NamedValue, Slope},
-    formula::{Expr, Formula},
+    formula::{EvaluationResult, Expr, Formula},
     interface::{IInteger, INode, IncrementMode},
     node_base::{NodeAttributeBase, NodeBase, NodeElementBase},
     store::{CacheStore, NodeId, NodeStore, ValueStore},
@@ -73,6 +75,19 @@ impl IntConverterNode {
     pub fn slope(&self) -> Slope {
         self.slope
     }
+
+    fn conversion(&self) -> utils::Conversion<'_, i64> {
+        utils::Conversion {
+            source: self.p_value,
+            slope: self.slope,
+            formula: &self.formula_from,
+            collector: utils::FormulaEnvCollector::new(
+                &self.p_variables,
+                &self.constants,
+                &self.expressions,
+            ),
+        }
+    }
 }
 
 impl INode for IntConverterNode {
@@ -128,33 +143,62 @@ impl IInteger for IntConverterNode {
 
     fn min<T: ValueStore, U: CacheStore>(
         &self,
-        _: &mut impl Device,
-        _: &impl NodeStore,
-        _: &mut ValueCtxt<T, U>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<i64> {
-        Ok(i64::MIN)
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Min,
+                EvaluationResult::as_integer,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(i64::MIN))
     }
 
     fn max<T: ValueStore, U: CacheStore>(
         &self,
-        _: &mut impl Device,
-        _: &impl NodeStore,
-        _: &mut ValueCtxt<T, U>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<i64> {
-        Ok(i64::MAX)
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Max,
+                EvaluationResult::as_integer,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(i64::MAX))
     }
 
-    fn inc_mode(&self, _: &impl NodeStore) -> Option<IncrementMode> {
-        None
+    fn inc_mode(&self, store: &impl NodeStore) -> Option<IncrementMode> {
+        if self.slope == Slope::Varying || !utils::is_affine(&self.formula_from, &self.expressions)
+        {
+            return None;
+        }
+        utils::inc_mode_from_nid(self.p_value, store)
     }
 
     fn inc<T: ValueStore, U: CacheStore>(
         &self,
-        _: &mut impl Device,
-        _: &impl NodeStore,
-        _: &mut ValueCtxt<T, U>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<Option<i64>> {
-        Ok(None)
+        if self.inc_mode(store).is_none() {
+            return Ok(None);
+        }
+        let Some((a, b)) = self.conversion().adjacent_values(device, store, cx)? else {
+            return Ok(None);
+        };
+        let step = a.as_integer().abs_diff(b.as_integer());
+        Ok(i64::try_from(step).ok().filter(|&step| step > 0))
     }
 
     fn valid_value_set(&self, _: &impl NodeStore) -> &[i64] {

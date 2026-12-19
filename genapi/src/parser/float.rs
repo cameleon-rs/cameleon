@@ -38,18 +38,14 @@ impl Parse for FloatNode {
         let value_kind = node.parse(node_builder, value_builder, cache_builder);
         let min = node
             .parse_if(MIN, node_builder, value_builder, cache_builder)
-            .or_else(|| node.parse_if(P_MIN, node_builder, value_builder, cache_builder))
-            .unwrap_or_else(|| {
-                let id = value_builder.store(f64::MIN);
-                ImmOrPNode::Imm(id)
-            });
+            .or_else(|| node.parse_if(P_MIN, node_builder, value_builder, cache_builder));
+        let default_min = min.is_none();
+        let min = min.unwrap_or_else(|| ImmOrPNode::Imm(value_builder.store(f64::MIN)));
         let max = node
             .parse_if(MAX, node_builder, value_builder, cache_builder)
-            .or_else(|| node.parse_if(P_MAX, node_builder, value_builder, cache_builder))
-            .unwrap_or_else(|| {
-                let id = value_builder.store(f64::MAX);
-                ImmOrPNode::Imm(id)
-            });
+            .or_else(|| node.parse_if(P_MAX, node_builder, value_builder, cache_builder));
+        let default_max = max.is_none();
+        let max = max.unwrap_or_else(|| ImmOrPNode::Imm(value_builder.store(f64::MAX)));
         let inc = node
             .parse_if(INC, node_builder, value_builder, cache_builder)
             .or_else(|| node.parse_if(P_INC, node_builder, value_builder, cache_builder));
@@ -76,6 +72,8 @@ impl Parse for FloatNode {
             value_kind,
             min,
             max,
+            default_min,
+            default_max,
             inc,
             unit,
             representation,
