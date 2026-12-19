@@ -809,10 +809,8 @@ impl<'a> Lexer<'a> {
             && self.peek_char_raw(';', 3)
         {
             ('>', self.cur + 4)
-        } else if let Some(c) = self.src.get(self.cur).map(|c| *c as char) {
-            (c, self.cur + 1)
         } else {
-            return None;
+            (char::from(*self.src.get(self.cur)?), self.cur + 1)
         };
 
         self.peek_char = Some((peek, idx));
