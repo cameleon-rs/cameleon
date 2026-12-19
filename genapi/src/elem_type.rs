@@ -5,11 +5,7 @@
 #![allow(clippy::upper_case_acronyms)]
 use std::marker::PhantomData;
 
-use super::{
-    ivalue::IValue,
-    store::{CacheStore, NodeId, NodeStore, ValueStore},
-    Device, GenApiResult, ValueCtxt,
-};
+use super::store::NodeId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NameSpace {
@@ -279,21 +275,6 @@ pub enum AddressKind {
     PIndex(RegPIndex),
 }
 
-impl AddressKind {
-    pub(super) fn value<T: ValueStore, U: CacheStore>(
-        &self,
-        device: &mut impl Device,
-        store: &impl NodeStore,
-        cx: &mut ValueCtxt<T, U>,
-    ) -> GenApiResult<i64> {
-        match self {
-            Self::Address(i) => i.value(device, store, cx),
-            Self::IntSwissKnife(nid) => nid.value(device, store, cx),
-            Self::PIndex(p_index) => p_index.value(device, store, cx),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct RegPIndex {
     pub(crate) offset: Option<ImmOrPNode<i64>>,
@@ -309,21 +290,6 @@ impl RegPIndex {
     #[must_use]
     pub fn p_index(&self) -> NodeId {
         self.p_index
-    }
-
-    pub(super) fn value<T: ValueStore, U: CacheStore>(
-        &self,
-        device: &mut impl Device,
-        store: &impl NodeStore,
-        cx: &mut ValueCtxt<T, U>,
-    ) -> GenApiResult<i64> {
-        let base = self.p_index.value(device, store, cx)?;
-        if let Some(offset) = &self.offset {
-            let offset: i64 = offset.value(device, store, cx)?;
-            Ok(base * offset)
-        } else {
-            Ok(base)
-        }
     }
 }
 
