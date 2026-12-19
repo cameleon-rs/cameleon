@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::HashSet;
+
 use tracing::debug;
 
 use crate::{
@@ -15,8 +17,8 @@ use crate::{
 
 use super::{
     elem_name::{
-        ACCESS_MODE, CACHEABLE, ENDIANNESS, POLLING_TIME, P_INVALIDATOR, P_SELECTED,
-        REPRESENTATION, SIGN, STREAMABLE, STRUCT_ENTRY, STRUCT_REG, UNIT,
+        ACCESS_MODE, CACHEABLE, ENDIANNESS, POLLING_TIME, P_SELECTED, REPRESENTATION, SIGN,
+        STREAMABLE, STRUCT_ENTRY, STRUCT_REG, UNIT,
     },
     xml, Parse,
 };
@@ -37,10 +39,29 @@ impl StructRegNode {
     ) -> Vec<MaskedIntRegNode> {
         let register_base = self.register_base;
         let endianness = self.endianness;
-        self.entries
+        let entries: Vec<_> = self
+            .entries
             .into_iter()
-            .map(|ent| ent.into_masked_int_reg(register_base.clone(), endianness, cache_builder))
-            .collect()
+            .map(|ent| ent.into_masked_int_reg(register_base.clone(), endianness))
+            .collect();
+
+        // A masked write uses the whole cached word. A change to any field,
+        // including one triggered by a field-specific pInvalidator, makes all
+        // copies of that word stale. Collect sources after resolving inheritance.
+        let mut sources = HashSet::new();
+        for entry in &entries {
+            sources.insert(entry.attr_base.id);
+            sources.extend(entry.register_base().p_invalidators());
+        }
+        for entry in &entries {
+            let target = entry.attr_base.id;
+            for &source in &sources {
+                if source != target || entry.register_base().p_invalidators().contains(&source) {
+                    cache_builder.store_invalidator(source, target);
+                }
+            }
+        }
+        entries
     }
 }
 
@@ -107,8 +128,8 @@ macro_rules! merge_impl {
     };
 
     ($lhs:ident, $rhs:ident, $name:ident, vec) => {
-        if $rhs.$name.is_empty() {
-            $lhs.$name = $rhs.$name.clone();
+        if !$rhs.$name.is_empty() {
+            $lhs.$name = $rhs.$name;
         }
     };
 }
@@ -118,7 +139,6 @@ impl StructEntryNode {
         self,
         mut register_base: RegisterBase,
         endianness: Endianness,
-        cache_builder: &mut impl CacheStoreBuilder,
     ) -> MaskedIntRegNode {
         let attr_base = self.attr_base;
         let elem_base = &mut register_base.elem_base;
@@ -133,7 +153,6 @@ impl StructEntryNode {
         merge_impl!(register_base, self, polling_time);
         merge_impl!(register_base, self, p_invalidators, vec);
 
-        register_base.store_invalidators(attr_base.id, cache_builder);
         MaskedIntRegNode {
             attr_base,
             register_base,
@@ -181,10 +200,10 @@ impl Parse for StructEntryNode {
         debug_assert_eq!(node.tag_name(), STRUCT_ENTRY);
 
         let attr_base = node.parse(node_builder, value_builder, cache_builder);
-        let elem_base = node.parse(node_builder, value_builder, cache_builder);
-
-        let p_invalidators =
-            node.parse_while(P_INVALIDATOR, node_builder, value_builder, cache_builder);
+        let mut elem_base: NodeElementBase = node.parse(node_builder, value_builder, cache_builder);
+        // In a StructEntry, pInvalidator immediately follows the common node
+        // elements and has already been consumed by the NodeElementBase parser.
+        let p_invalidators = std::mem::take(&mut elem_base.p_invalidators);
         let access_mode = node
             .parse_if(ACCESS_MODE, node_builder, value_builder, cache_builder)
             .unwrap_or(AccessMode::RO);
@@ -236,6 +255,7 @@ mod tests {
                 <Address>0x10000</Address>
                 <Length>4</Length>
                 <pPort>Device</pPort>
+                <pInvalidator>ParentInvalidator</pInvalidator>
                 <Endianess>BigEndian</Endianess>
 
                 <StructEntry Name="StructEntry0">
@@ -270,6 +290,13 @@ mod tests {
 
         let masked_int_reg0 = &masked_int_regs[0];
         assert_eq!(
+            masked_int_reg0.register_base().p_invalidators(),
+            &[
+                node_builder.get_or_intern("Invalidator0"),
+                node_builder.get_or_intern("Invalidator1"),
+            ]
+        );
+        assert_eq!(
             masked_int_reg0.node_base().id(),
             node_builder.get_or_intern("StructEntry0")
         );
@@ -287,6 +314,10 @@ mod tests {
         );
 
         let masked_int_reg1 = &masked_int_regs[1];
+        assert_eq!(
+            masked_int_reg1.register_base().p_invalidators(),
+            &[node_builder.get_or_intern("ParentInvalidator")]
+        );
         assert_eq!(
             masked_int_reg1.node_base().id(),
             node_builder.get_or_intern("StructEntry1")
