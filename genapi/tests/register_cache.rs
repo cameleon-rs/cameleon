@@ -93,6 +93,38 @@ fn reconfiguring_offset_after_binning_preserves_the_new_y_offset() {
 }
 
 #[test]
+fn invalidating_one_field_refreshes_the_word_cached_by_its_sibling() {
+    // Only Y is affected by binning. X still caches the whole register.
+    let xml = XML
+        .replace("<pInvalidator>Binning</pInvalidator>", "")
+        .replace(
+            r#"<StructEntry Name="OffsetY">"#,
+            r#"<StructEntry Name="OffsetY"><pInvalidator>Binning</pInvalidator>"#,
+        );
+    let builder: GenApiBuilder = GenApiBuilder::default();
+    let (_, store, mut cx) = builder.build(&xml).unwrap();
+    let mut device = Camera {
+        binning: 1,
+        offsets: [0, 16],
+    };
+    let x = store
+        .id_by_name("OffsetX")
+        .unwrap()
+        .expect_iinteger_kind(&store)
+        .unwrap();
+    let binning = store
+        .id_by_name("Binning")
+        .unwrap()
+        .expect_iinteger_kind(&store)
+        .unwrap();
+    assert_eq!(x.value(&mut device, &store, &mut cx).unwrap(), 0);
+    binning.set_value(2, &mut device, &store, &mut cx).unwrap();
+    assert_eq!(device.offsets, [0, 8]);
+    x.set_value(6, &mut device, &store, &mut cx).unwrap();
+    assert_eq!(device.offsets, [6, 8]);
+}
+
+#[test]
 fn writing_a_sibling_preserves_the_other_updated_field() {
     let builder: GenApiBuilder = GenApiBuilder::default();
     let (_, store, mut cx) = builder.build(&XML).unwrap();

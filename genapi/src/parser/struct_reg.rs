@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::HashSet;
+
 use tracing::debug;
 
 use crate::{
@@ -37,20 +39,29 @@ impl StructRegNode {
     ) -> Vec<MaskedIntRegNode> {
         let register_base = self.register_base;
         let endianness = self.endianness;
-        // Each entry caches the entire register under its own node ID. A write
-        // through another entry changes the word used by its next masked write.
-        for entry in &self.entries {
-            for other in &self.entries {
-                if entry.attr_base.id != other.attr_base.id {
-                    cache_builder.store_invalidator(entry.attr_base.id, other.attr_base.id);
+        let entries: Vec<_> = self
+            .entries
+            .into_iter()
+            .map(|ent| ent.into_masked_int_reg(register_base.clone(), endianness))
+            .collect();
+
+        // A masked write uses the whole cached word. A change to any field,
+        // including one triggered by a field-specific pInvalidator, makes all
+        // copies of that word stale. Collect sources after resolving inheritance.
+        let mut sources = HashSet::new();
+        for entry in &entries {
+            sources.insert(entry.attr_base.id);
+            sources.extend(entry.register_base().p_invalidators());
+        }
+        for entry in &entries {
+            let target = entry.attr_base.id;
+            for &source in &sources {
+                if source != target || entry.register_base().p_invalidators().contains(&source) {
+                    cache_builder.store_invalidator(source, target);
                 }
             }
         }
-
-        self.entries
-            .into_iter()
-            .map(|ent| ent.into_masked_int_reg(register_base.clone(), endianness, cache_builder))
-            .collect()
+        entries
     }
 }
 
@@ -128,7 +139,6 @@ impl StructEntryNode {
         self,
         mut register_base: RegisterBase,
         endianness: Endianness,
-        cache_builder: &mut impl CacheStoreBuilder,
     ) -> MaskedIntRegNode {
         let attr_base = self.attr_base;
         let elem_base = &mut register_base.elem_base;
@@ -143,7 +153,6 @@ impl StructEntryNode {
         merge_impl!(register_base, self, polling_time);
         merge_impl!(register_base, self, p_invalidators, vec);
 
-        register_base.store_invalidators(attr_base.id, cache_builder);
         MaskedIntRegNode {
             attr_base,
             register_base,
