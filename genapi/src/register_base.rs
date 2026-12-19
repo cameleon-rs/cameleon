@@ -74,23 +74,32 @@ impl RegisterBase {
         cx: &mut ValueCtxt<T, U>,
         f: impl FnOnce(&[u8]) -> GenApiResult<R>,
     ) -> GenApiResult<R> {
-        let length = self.length(device, store, cx)?;
-        let address = self.address(device, store, cx)?;
+        let (address, length) = self.location(device, store, cx)?;
         if let Some(cache) = cx.get_cache(nid, address, length) {
             f(cache)
         } else {
             let mut buf = vec![0; length as usize];
-            self.read_and_cache(nid, address, length, &mut buf, device, store, cx)?;
+            self.read_at(nid, (address, length), &mut buf, device, store, cx)?;
             f(&buf)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_and_cache<T: ValueStore, U: CacheStore>(
         &self,
         nid: NodeId,
-        address: i64,
-        length: i64,
+        buf: &mut [u8],
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
+    ) -> GenApiResult<()> {
+        let location = self.location(device, store, cx)?;
+        self.read_at(nid, location, buf, device, store, cx)
+    }
+
+    fn read_at<T: ValueStore, U: CacheStore>(
+        &self,
+        nid: NodeId,
+        (address, length): (i64, i64),
         buf: &mut [u8],
         device: &mut impl Device,
         store: &impl NodeStore,
@@ -127,7 +136,7 @@ impl RegisterBase {
             ));
         }
 
-        let address = self.address(device, store, cx)?;
+        let address = self.resolve_address(Some(length), device, store, cx)?;
         self.p_port
             .expect_iport_kind(store)?
             .write(address, buf, device, store, cx)?;
@@ -144,9 +153,50 @@ impl RegisterBase {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<i64> {
-        let mut address = 0;
+        self.resolve_address(None, device, store, cx)
+    }
+
+    fn location<T: ValueStore, U: CacheStore>(
+        &self,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
+    ) -> GenApiResult<(i64, i64)> {
+        let length = self.length(device, store, cx)?;
+        let address = self.resolve_address(Some(length), device, store, cx)?;
+        Ok((address, length))
+    }
+
+    fn resolve_address<T: ValueStore, U: CacheStore>(
+        &self,
+        mut length: Option<i64>,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
+    ) -> GenApiResult<i64> {
+        let overflow = || GenApiError::invalid_data("register address overflow".into());
+        let mut address = 0_i64;
         for addr_kind in self.address_kinds() {
-            address += addr_kind.value(device, store, cx)?;
+            let offset = match addr_kind {
+                AddressKind::Address(value) => value.value(device, store, cx)?,
+                AddressKind::IntSwissKnife(nid) => nid.value(device, store, cx)?,
+                AddressKind::PIndex(index) => {
+                    let value: i64 = index.p_index().value(device, store, cx)?;
+                    // An omitted offset defaults to the register length. Reuse the
+                    // same pLength for all indices and the transfer itself.
+                    let stride = match (index.offset(), length) {
+                        (Some(offset), _) => offset.value(device, store, cx)?,
+                        (None, Some(size)) => size,
+                        (None, None) => {
+                            let size = self.length(device, store, cx)?;
+                            length = Some(size);
+                            size
+                        }
+                    };
+                    value.checked_mul(stride).ok_or_else(overflow)?
+                }
+            };
+            address = address.checked_add(offset).ok_or_else(overflow)?;
         }
         Ok(address)
     }
