@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use cameleon_genapi::{builder::GenApiBuilder, prelude::*, store::NodeStore, Device};
+use cameleon_genapi::{builder::GenApiBuilder, prelude::*, store::NodeStore, Device, GenApiError};
 
 type DeviceResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -72,6 +72,28 @@ fn omitted_offset_uses_register_length_for_reads_and_writes() {
     integer.set_value(42, &mut device, &store, &mut cx).unwrap();
     assert_eq!(device.reads, [expected]);
     assert_eq!(device.writes, [expected]);
+}
+
+#[test]
+fn overflowing_index_cannot_write_to_a_wrapped_address() {
+    // The first index overflows when multiplied by the register length.
+    // The second fits until the base address is added.
+    for index in [i64::MAX / 4 + 1, i64::MAX / 4] {
+        let xml = XML.replace("<Value>3</Value>", &format!("<Value>{index}</Value>"));
+        let builder: GenApiBuilder = GenApiBuilder::default();
+        let (_, store, mut cx) = builder.build(&xml).unwrap();
+        let mut device = TestDevice::default();
+        let reg = store
+            .id_by_name("Data")
+            .unwrap()
+            .expect_iregister_kind(&store)
+            .unwrap();
+        assert!(matches!(
+            reg.write(&[0; 4], &mut device, &store, &mut cx),
+            Err(GenApiError::InvalidData(_))
+        ));
+        assert!(device.writes.is_empty());
+    }
 }
 
 #[test]

@@ -174,9 +174,10 @@ impl RegisterBase {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<i64> {
-        let mut address = 0;
+        let overflow = || GenApiError::invalid_data("register address overflow".into());
+        let mut address = 0_i64;
         for addr_kind in self.address_kinds() {
-            address += match addr_kind {
+            let offset = match addr_kind {
                 AddressKind::Address(value) => value.value(device, store, cx)?,
                 AddressKind::IntSwissKnife(nid) => nid.value(device, store, cx)?,
                 AddressKind::PIndex(index) => {
@@ -192,9 +193,10 @@ impl RegisterBase {
                             size
                         }
                     };
-                    value * stride
+                    value.checked_mul(stride).ok_or_else(overflow)?
                 }
             };
+            address = address.checked_add(offset).ok_or_else(overflow)?;
         }
         Ok(address)
     }
