@@ -241,29 +241,18 @@ impl StreamingLoop {
                 last_buf_len = Some(len);
             }
 
-            let payload_len = payload_len - last_buf_len.unwrap();
+            let trailer_len = last_buf_len.unwrap();
+            let payload_len = payload_len - trailer_len;
 
-            // We received the data from the bulk transfers, try to parse stuff now.
-            let leader = match u3v_stream::Leader::parse(&leader_buf)
-                .map_err(|e| StreamError::InvalidPayload(format!("{e}").into()))
-            {
-                Ok(leader) => leader,
+            let (leader, trailer) = match parse_headers(
+                &leader_buf,
+                first_buf_len.unwrap(),
+                &trailer_buf,
+                trailer_len,
+            ) {
+                Ok(headers) => headers,
                 Err(err) => {
                     warn!(?err);
-                    // Reuse `payload_buf`.
-                    payload_buf_opt = Some(payload_buf);
-                    self.sender.try_send(Err(err)).ok();
-                    continue;
-                }
-            };
-
-            let trailer = match u3v_stream::Trailer::parse(&trailer_buf)
-                .map_err(|e| StreamError::InvalidPayload(format!("invalid trailer: {e}").into()))
-            {
-                Ok(trailer) => trailer,
-                Err(err) => {
-                    warn!(?err);
-                    // Reuse `payload_buf`.
                     payload_buf_opt = Some(payload_buf);
                     self.sender.try_send(Err(err)).ok();
                     continue;
@@ -295,6 +284,39 @@ impl StreamingLoop {
             }
         }
     }
+}
+
+fn parse_headers<'a>(
+    leader_buf: &'a [u8],
+    leader_len: usize,
+    trailer_buf: &'a [u8],
+    trailer_len: usize,
+) -> StreamResult<(u3v_stream::Leader<'a>, u3v_stream::Trailer<'a>)> {
+    // The aligned buffers are reused. Bytes beyond the completed transfers may
+    // belong to an earlier block, including the type-specific header fields.
+    let leader = u3v_stream::Leader::parse(&leader_buf[..leader_len]).map_err(|e| {
+        StreamError::InvalidPayload(
+            format!("invalid leader ({leader_len} bytes received): {e}").into(),
+        )
+    })?;
+    check_header_size("leader", leader.leader_size(), leader_len)?;
+
+    let trailer = u3v_stream::Trailer::parse(&trailer_buf[..trailer_len]).map_err(|e| {
+        StreamError::InvalidPayload(
+            format!("invalid trailer ({trailer_len} bytes received): {e}").into(),
+        )
+    })?;
+    check_header_size("trailer", trailer.trailer_size(), trailer_len)?;
+    Ok((leader, trailer))
+}
+
+fn check_header_size(kind: &str, declared: u16, received: usize) -> StreamResult<()> {
+    if usize::from(declared) > received {
+        return Err(StreamError::InvalidPayload(
+            format!("incomplete {kind} (expected {declared} bytes, received {received})").into(),
+        ));
+    }
+    Ok(())
 }
 
 struct PayloadBuilder<'a> {
@@ -586,6 +608,67 @@ fn read_trailer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A chunk leader and trailer from a previous transfer in aligned buffers.
+    fn header_buffers() -> ([u8; 64], [u8; 64]) {
+        let mut leader = [0; 64];
+        leader[..4].copy_from_slice(b"U3VL");
+        leader[6..8].copy_from_slice(&28_u16.to_le_bytes());
+        leader[18..20].copy_from_slice(&0x4000_u16.to_le_bytes());
+        let mut trailer = [0; 64];
+        trailer[..4].copy_from_slice(b"U3VT");
+        trailer[6..8].copy_from_slice(&32_u16.to_le_bytes());
+        (leader, trailer)
+    }
+
+    #[test]
+    fn short_first_leader_is_distinct_from_bad_magic() {
+        let (_, trailer) = header_buffers();
+        let mut leader = [0; 64];
+        leader[..3].copy_from_slice(b"U3V");
+        let err = parse_headers(&leader, 3, &trailer, 32).unwrap_err();
+        assert!(err.to_string().contains("leader"), "{:?}", err);
+        assert!(err.to_string().contains("3 bytes"), "{:?}", err);
+        assert!(!err.to_string().contains("invalid prefix magic"));
+
+        leader[3] = b'T';
+        let err = parse_headers(&leader, 28, &trailer, 32).unwrap_err();
+        assert!(err.to_string().contains("invalid prefix magic"));
+    }
+
+    #[test]
+    fn short_transfers_cannot_reuse_previous_header_bytes() {
+        let (leader, trailer) = header_buffers();
+        for len in [0, 3, 19, 20, 27] {
+            assert!(
+                parse_headers(&leader, len, &trailer, 32).is_err(),
+                "leader length {}",
+                len
+            );
+        }
+        for len in [0, 3, 27, 28, 31] {
+            assert!(
+                parse_headers(&leader, 28, &trailer, len).is_err(),
+                "trailer length {}",
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn complete_headers_can_be_shorter_than_the_aligned_buffers() {
+        let (leader, trailer) = header_buffers();
+        for (leader_len, trailer_len) in [(28, 32), (64, 64)] {
+            let (leader, trailer) =
+                parse_headers(&leader, leader_len, &trailer, trailer_len).unwrap();
+            leader
+                .specific_leader_as::<u3v_stream::ChunkLeader>()
+                .unwrap();
+            trailer
+                .specific_trailer_as::<u3v_stream::ChunkTrailer>()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn skip_duplicate_final_transfer() {
