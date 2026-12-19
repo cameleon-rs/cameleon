@@ -512,7 +512,7 @@ impl StreamParams {
         let payload_final2_size = sirm.payload_final_transfer2_size(ctrl)? as usize;
         let timeout = abrm.maximum_device_response_time(ctrl)?;
 
-        Ok(Self::new(
+        let mut params = Self::new(
             leader_size,
             trailer_size,
             payload_size,
@@ -520,7 +520,22 @@ impl StreamParams {
             payload_final1_size,
             payload_final2_size,
             timeout,
-        ))
+        );
+        if payload_final2_size != 0 {
+            params.check_final_transfer(sirm.required_payload_size(ctrl)?);
+        }
+        Ok(params)
+    }
+
+    fn check_final_transfer(&mut self, required_payload_size: u64) {
+        // Some cameras report a second final transfer even when the first
+        // already completes the payload. Queuing it would consume the trailer.
+        // The sizes and count are 32-bit SIRM registers.
+        let covered =
+            self.payload_size as u64 * self.payload_count as u64 + self.payload_final1_size as u64;
+        if covered >= required_payload_size {
+            self.payload_final2_size = 0;
+        }
     }
 }
 
@@ -547,12 +562,11 @@ fn read_payload(
         cursor += payload_size;
     }
 
-    if params.payload_final1_size != 0 {
-        async_pool.submit(&mut buf[cursor..cursor + params.payload_final1_size])?;
-        cursor += params.payload_final1_size;
-    }
-    if params.payload_final2_size != 0 {
-        async_pool.submit(&mut buf[cursor..cursor + params.payload_final2_size])?;
+    for size in [params.payload_final1_size, params.payload_final2_size] {
+        if size != 0 {
+            async_pool.submit(&mut buf[cursor..cursor + size])?;
+            cursor += size;
+        }
     }
 
     Ok(())
@@ -567,4 +581,33 @@ fn read_trailer(
     async_pool.submit(&mut buf[..trailer_size])?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_duplicate_final_transfer() {
+        let mut params = StreamParams::new(52, 32, 65536, 0, 307200, 307200, Duration::ZERO);
+        params.check_final_transfer(307200);
+        assert_eq!(params.payload_final2_size, 0);
+        assert_eq!(params.maximum_payload_size(), 307200);
+    }
+
+    #[test]
+    fn count_full_transfers_and_preserve_alignment() {
+        let mut params = StreamParams::new(52, 32, 1024, 2, 512, 512, Duration::ZERO);
+        params.check_final_transfer(2559);
+        assert_eq!(params.maximum_payload_size(), 2560);
+        assert_eq!(params.payload_final1_size, 512);
+    }
+
+    #[test]
+    fn keep_second_final_transfer_when_payload_needs_it() {
+        let mut params = StreamParams::new(52, 32, 1024, 2, 512, 512, Duration::ZERO);
+        params.check_final_transfer(2561);
+        assert_eq!(params.payload_final2_size, 512);
+        assert_eq!(params.maximum_payload_size(), 3072);
+    }
 }
