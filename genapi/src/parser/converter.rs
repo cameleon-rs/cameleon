@@ -58,9 +58,7 @@ impl Parse for ConverterNode {
         let slope = node
             .parse_if(SLOPE, node_builder, value_builder, cache_builder)
             .unwrap_or_default();
-        let is_linear = node
-            .parse_if(IS_LINEAR, node_builder, value_builder, cache_builder)
-            .unwrap_or_default();
+        let is_linear = node.parse_if(IS_LINEAR, node_builder, value_builder, cache_builder);
 
         Self {
             attr_base,

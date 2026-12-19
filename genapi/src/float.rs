@@ -8,7 +8,7 @@ use super::{
     ivalue::IValue,
     node_base::{NodeAttributeBase, NodeBase, NodeElementBase},
     store::{CacheStore, FloatId, NodeStore, ValueStore},
-    Device, GenApiResult, ValueCtxt,
+    utils, Device, GenApiResult, ValueCtxt,
 };
 
 #[derive(Debug, Clone)]
@@ -20,6 +20,8 @@ pub struct FloatNode {
     pub(crate) value_kind: ValueKind<FloatId>,
     pub(crate) min: ImmOrPNode<FloatId>,
     pub(crate) max: ImmOrPNode<FloatId>,
+    pub(crate) default_min: bool,
+    pub(crate) default_max: bool,
     pub(crate) inc: Option<ImmOrPNode<f64>>,
     pub(crate) unit: Option<String>,
     pub(crate) representation: FloatRepresentation,
@@ -120,17 +122,18 @@ impl IFloat for FloatNode {
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<f64> {
         let value = self.min.value(device, store, cx)?;
-        if value == f64::MIN {
-            if let Some(p_value) = self.p_value() {
-                if let Some(node) = p_value.as_ifloat_kind(store) {
-                    return node.min(device, store, cx);
-                }
-                if let Some(node) = p_value.as_iinteger_kind(store) {
-                    return node.min(device, store, cx).map(|value| value as f64);
-                }
+        // Explicit XML bounds and runtime overrides take precedence over pValue.
+        if !self.default_min || value != f64::MIN {
+            return Ok(value);
+        }
+        if let Some(id) = self.p_value() {
+            if let Some(node) = id.as_ifloat_kind(store) {
+                return node.min(device, store, cx);
+            }
+            if let Some(node) = id.as_iinteger_kind(store) {
+                return node.min(device, store, cx).map(|value| value as f64);
             }
         }
-
         Ok(value)
     }
 
@@ -144,22 +147,27 @@ impl IFloat for FloatNode {
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<f64> {
         let value = self.max.value(device, store, cx)?;
-        if value == f64::MAX {
-            if let Some(p_value) = self.p_value() {
-                if let Some(node) = p_value.as_ifloat_kind(store) {
-                    return node.max(device, store, cx);
-                }
-                if let Some(node) = p_value.as_iinteger_kind(store) {
-                    return node.max(device, store, cx).map(|value| value as f64);
-                }
+        // Explicit XML bounds and runtime overrides take precedence over pValue.
+        if !self.default_max || value != f64::MAX {
+            return Ok(value);
+        }
+        if let Some(id) = self.p_value() {
+            if let Some(node) = id.as_ifloat_kind(store) {
+                return node.max(device, store, cx);
+            }
+            if let Some(node) = id.as_iinteger_kind(store) {
+                return node.max(device, store, cx).map(|value| value as f64);
             }
         }
-
         Ok(value)
     }
 
-    fn inc_mode(&self, _store: &impl NodeStore) -> Option<IncrementMode> {
-        Some(IncrementMode::FixedIncrement)
+    fn inc_mode(&self, store: &impl NodeStore) -> Option<IncrementMode> {
+        if self.inc.is_some() {
+            Some(IncrementMode::FixedIncrement)
+        } else {
+            utils::inc_mode_from_nid(self.p_value()?, store)
+        }
     }
 
     #[tracing::instrument(skip(self, device, store, cx),
@@ -171,21 +179,20 @@ impl IFloat for FloatNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<Option<f64>> {
-        let inc = self.inc.map(|n| n.value(device, store, cx)).transpose()?;
-        if inc.is_none() {
-            if let Some(p_value) = self.p_value() {
-                if let Some(node) = p_value.as_ifloat_kind(store) {
-                    return node.inc(device, store, cx);
-                }
-                if let Some(node) = p_value.as_iinteger_kind(store) {
-                    return node
-                        .inc(device, store, cx)
-                        .map(|inc| inc.map(|value| value as f64));
-                }
+        if let Some(inc) = self.inc {
+            return inc.value(device, store, cx).map(Some);
+        }
+        if let Some(id) = self.p_value() {
+            if let Some(node) = id.as_ifloat_kind(store) {
+                return node.inc(device, store, cx);
+            }
+            if let Some(node) = id.as_iinteger_kind(store) {
+                return node
+                    .inc(device, store, cx)
+                    .map(|inc| inc.map(|value| value as f64));
             }
         }
-
-        Ok(inc)
+        Ok(None)
     }
 
     fn representation(&self, _store: &impl NodeStore) -> FloatRepresentation {

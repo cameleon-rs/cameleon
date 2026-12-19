@@ -5,9 +5,9 @@
 use std::{borrow::Cow, collections::HashMap, convert::TryInto};
 
 use super::{
-    elem_type::{Endianness, NamedValue, Sign},
-    formula::{EvaluationResult, Expr},
-    interface::{IBoolean, IEnumeration, IFloat, IInteger},
+    elem_type::{Endianness, NamedValue, Sign, Slope},
+    formula::{BinOpKind, EvaluationResult, Expr, Formula, UnOpKind},
+    interface::{IBoolean, IEnumeration, IFloat, IInteger, IncrementMode},
     store::{CacheStore, NodeId, NodeStore, ValueStore},
     Device, GenApiError, GenApiResult, ValueCtxt,
 };
@@ -206,7 +206,138 @@ impl<'a, T: Copy + Into<Expr>> FormulaEnvCollector<'a, T> {
     }
 }
 
-pub(super) fn min_from_nid<T, U>(
+pub(super) enum Bound {
+    Min,
+    Max,
+}
+
+/// When IsLinear is absent, infer a fixed step only for affine formulas.
+/// Constants and pVariables are held fixed during a single conversion.
+pub(super) fn is_affine(formula: &Formula, expressions: &[NamedValue<Expr>]) -> bool {
+    fn degree(expr: &Expr, expressions: &[NamedValue<Expr>], depth: usize) -> Option<u8> {
+        match expr {
+            Expr::Integer(_) | Expr::Float(_) => Some(0),
+            Expr::Ident(name) if name == "TO" => Some(1),
+            Expr::Ident(name) => match expressions.iter().find(|e| e.name() == name) {
+                Some(e) => degree(e.value_ref(), expressions, depth.checked_sub(1)?),
+                None => Some(0),
+            },
+            Expr::UnOp {
+                kind: UnOpKind::Neg,
+                expr,
+            } => degree(expr, expressions, depth),
+            Expr::BinOp { kind, lhs, rhs } => {
+                let a = degree(lhs, expressions, depth)?;
+                let b = degree(rhs, expressions, depth)?;
+                match kind {
+                    BinOpKind::Add | BinOpKind::Sub => Some(a.max(b)),
+                    BinOpKind::Mul if a + b <= 1 => Some(a + b),
+                    BinOpKind::Div if b == 0 => Some(a),
+                    _ if a == 0 && b == 0 => Some(0),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    degree(formula.expr(), expressions, expressions.len()) == Some(1)
+}
+
+/// Both converter kinds use the same raw values and formula environment.
+/// Only the final conversion to the exposed numeric type differs.
+pub(super) struct Conversion<'a, C> {
+    pub source: NodeId,
+    pub slope: Slope,
+    pub formula: &'a Formula,
+    pub collector: FormulaEnvCollector<'a, C>,
+}
+
+impl<C: Copy + Into<Expr>> Conversion<'_, C> {
+    pub fn bound<T: ValueStore, U: CacheStore, N: PartialOrd>(
+        self,
+        bound: Bound,
+        cast: fn(EvaluationResult) -> N,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
+    ) -> GenApiResult<Option<N>> {
+        // The extrema of a non-monotonic function can lie between the endpoints.
+        let raw = match (self.slope, &bound) {
+            (Slope::Varying, _) => return Ok(None),
+            (Slope::Increasing, Bound::Max) | (Slope::Decreasing, Bound::Min) => {
+                max_from_nid(self.source, device, store, cx)?
+            }
+            _ => min_from_nid(self.source, device, store, cx)?,
+        };
+        let mut env = self.collector.collect(device, store, cx)?;
+        let formula = self.formula;
+        let mut convert = |raw| {
+            // Integer nodes without explicit limits use the full i64 range.
+            // Evaluating e.g. -TO at i64::MIN would overflow before the cast.
+            let raw = match raw {
+                Expr::Integer(i @ (i64::MIN | i64::MAX)) => Expr::Float(i as f64),
+                other => other,
+            };
+            env.insert("TO", Cow::Owned(raw));
+            formula.eval(&env).map(cast)
+        };
+        let a = convert(raw)?;
+        if self.slope != Slope::Automatic {
+            return Ok(Some(a));
+        }
+        let b = convert(max_from_nid(self.source, device, store, cx)?)?;
+        Ok(Some(match bound {
+            Bound::Min if b < a => b,
+            Bound::Max if b > a => b,
+            _ => a,
+        }))
+    }
+
+    pub fn adjacent_values<T: ValueStore, U: CacheStore>(
+        self,
+        device: &mut impl Device,
+        store: &impl NodeStore,
+        cx: &mut ValueCtxt<T, U>,
+    ) -> GenApiResult<Option<(EvaluationResult, EvaluationResult)>> {
+        let Some(step) = inc_from_nid(self.source, device, store, cx)? else {
+            return Ok(None);
+        };
+        // An affine step does not depend on the offset. Avoid overflow or
+        // loss of precision when the source has no lower bound.
+        let start = match min_from_nid(self.source, device, store, cx)? {
+            Expr::Integer(i64::MIN) => Expr::Integer(0),
+            Expr::Float(f64::MIN) => Expr::Float(0.0),
+            other => other,
+        };
+        // Keep the source type until after evaluation. An integer converter can
+        // scale a fractional step, and a float converter can read a 64-bit integer.
+        let next = match (&start, step) {
+            (Expr::Integer(a), Expr::Integer(b)) if b > 0 => {
+                let Some(next) = a.checked_add(b) else {
+                    return Ok(None);
+                };
+                Expr::Integer(next)
+            }
+            (Expr::Float(a), Expr::Float(b)) if b > 0.0 => Expr::Float(a + b),
+            _ => return Ok(None),
+        };
+        let mut env = self.collector.collect(device, store, cx)?;
+        env.insert("TO", Cow::Owned(start));
+        let first = self.formula.eval(&env)?;
+        env.insert("TO", Cow::Owned(next));
+        Ok(Some((first, self.formula.eval(&env)?)))
+    }
+}
+
+pub(super) fn inc_mode_from_nid(nid: NodeId, store: &impl NodeStore) -> Option<IncrementMode> {
+    if let Some(node) = nid.as_iinteger_kind(store) {
+        node.inc_mode(store)
+    } else {
+        nid.as_ifloat_kind(store)?.inc_mode(store)
+    }
+}
+
+fn min_from_nid<T, U>(
     nid: NodeId,
     device: &mut impl Device,
     store: &impl NodeStore,
@@ -225,7 +356,7 @@ where
     }
 }
 
-pub(super) fn max_from_nid<T, U>(
+fn max_from_nid<T, U>(
     nid: NodeId,
     device: &mut impl Device,
     store: &impl NodeStore,
@@ -244,7 +375,7 @@ where
     }
 }
 
-pub(super) fn inc_from_nid<T, U>(
+fn inc_from_nid<T, U>(
     nid: NodeId,
     device: &mut impl Device,
     store: &impl NodeStore,

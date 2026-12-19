@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::convert::TryFrom;
+
 use super::{
     elem_type::{IntegerRepresentation, NamedValue, Slope},
     formula::{EvaluationResult, Expr, Formula},
@@ -10,14 +12,6 @@ use super::{
     store::{CacheStore, NodeId, NodeStore, ValueStore},
     utils, Device, GenApiError, GenApiResult, ValueCtxt,
 };
-
-fn expr_as_integer(expr: Expr) -> i64 {
-    match expr {
-        Expr::Integer(i) => i,
-        Expr::Float(f) => f as i64,
-        _ => unreachable!("node min/max/inc values must evaluate to immediate expressions"),
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct IntConverterNode {
@@ -82,19 +76,17 @@ impl IntConverterNode {
         self.slope
     }
 
-    fn eval_formula_from<T: ValueStore, U: CacheStore>(
-        &self,
-        to: impl Into<Expr>,
-        device: &mut impl Device,
-        store: &impl NodeStore,
-        cx: &mut ValueCtxt<T, U>,
-    ) -> GenApiResult<EvaluationResult> {
-        let mut collector =
-            utils::FormulaEnvCollector::new(&self.p_variables, &self.constants, &self.expressions);
-        collector.insert_imm("TO", to);
-        let var_env = collector.collect(device, store, cx)?;
-
-        self.formula_from.eval(&var_env)
+    fn conversion(&self) -> utils::Conversion<'_, i64> {
+        utils::Conversion {
+            source: self.p_value,
+            slope: self.slope,
+            formula: &self.formula_from,
+            collector: utils::FormulaEnvCollector::new(
+                &self.p_variables,
+                &self.constants,
+                &self.expressions,
+            ),
+        }
     }
 }
 
@@ -155,9 +147,16 @@ impl IInteger for IntConverterNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<i64> {
-        let raw_min = utils::min_from_nid(self.p_value, device, store, cx)?;
-        self.eval_formula_from(raw_min, device, store, cx)
-            .map(|value| value.as_integer())
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Min,
+                EvaluationResult::as_integer,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(i64::MIN))
     }
 
     fn max<T: ValueStore, U: CacheStore>(
@@ -166,13 +165,24 @@ impl IInteger for IntConverterNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<i64> {
-        let raw_max = utils::max_from_nid(self.p_value, device, store, cx)?;
-        self.eval_formula_from(raw_max, device, store, cx)
-            .map(|value| value.as_integer())
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Max,
+                EvaluationResult::as_integer,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(i64::MAX))
     }
 
-    fn inc_mode(&self, _: &impl NodeStore) -> Option<IncrementMode> {
-        None
+    fn inc_mode(&self, store: &impl NodeStore) -> Option<IncrementMode> {
+        if self.slope == Slope::Varying || !utils::is_affine(&self.formula_from, &self.expressions)
+        {
+            return None;
+        }
+        utils::inc_mode_from_nid(self.p_value, store)
     }
 
     fn inc<T: ValueStore, U: CacheStore>(
@@ -181,19 +191,14 @@ impl IInteger for IntConverterNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<Option<i64>> {
-        let Some(raw_inc) = utils::inc_from_nid(self.p_value, device, store, cx)? else {
+        if self.inc_mode(store).is_none() {
+            return Ok(None);
+        }
+        let Some((a, b)) = self.conversion().adjacent_values(device, store, cx)? else {
             return Ok(None);
         };
-        let raw_min = expr_as_integer(utils::min_from_nid(self.p_value, device, store, cx)?);
-        let raw_inc = expr_as_integer(raw_inc);
-        let min_plus_inc = self
-            .eval_formula_from(raw_min + raw_inc, device, store, cx)?
-            .as_integer();
-        let min = self
-            .eval_formula_from(raw_min, device, store, cx)?
-            .as_integer();
-
-        Ok(Some(min_plus_inc - min))
+        let step = a.as_integer().abs_diff(b.as_integer());
+        Ok(i64::try_from(step).ok().filter(|&step| step > 0))
     }
 
     fn valid_value_set(&self, _: &impl NodeStore) -> &[i64] {

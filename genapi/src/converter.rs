@@ -11,14 +11,6 @@ use super::{
     utils, Device, GenApiError, GenApiResult, ValueCtxt,
 };
 
-fn expr_as_float(expr: Expr) -> f64 {
-    match expr {
-        Expr::Integer(i) => i as f64,
-        Expr::Float(f) => f,
-        _ => unreachable!("node min/max/inc values must evaluate to immediate expressions"),
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ConverterNode {
     pub(crate) attr_base: NodeAttributeBase,
@@ -36,7 +28,7 @@ pub struct ConverterNode {
     pub(crate) display_notation: DisplayNotation,
     pub(crate) display_precision: i64,
     pub(crate) slope: Slope,
-    pub(crate) is_linear: bool,
+    pub(crate) is_linear: Option<bool>,
 }
 
 impl ConverterNode {
@@ -97,22 +89,20 @@ impl ConverterNode {
 
     #[must_use]
     pub fn is_linear(&self) -> bool {
-        self.is_linear
+        self.is_linear.unwrap_or_default()
     }
 
-    fn eval_formula_from<T: ValueStore, U: CacheStore>(
-        &self,
-        to: impl Into<Expr>,
-        device: &mut impl Device,
-        store: &impl NodeStore,
-        cx: &mut ValueCtxt<T, U>,
-    ) -> GenApiResult<EvaluationResult> {
-        let mut collector =
-            utils::FormulaEnvCollector::new(&self.p_variables, &self.constants, &self.expressions);
-        collector.insert_imm("TO", to);
-        let var_env = collector.collect(device, store, cx)?;
-
-        self.formula_from.eval(&var_env)
+    fn conversion(&self) -> utils::Conversion<'_, f64> {
+        utils::Conversion {
+            source: self.p_value,
+            slope: self.slope,
+            formula: &self.formula_from,
+            collector: utils::FormulaEnvCollector::new(
+                &self.p_variables,
+                &self.constants,
+                &self.expressions,
+            ),
+        }
     }
 }
 
@@ -173,9 +163,16 @@ impl IFloat for ConverterNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<f64> {
-        let raw_min = utils::min_from_nid(self.p_value, device, store, cx)?;
-        self.eval_formula_from(raw_min, device, store, cx)
-            .map(|value| value.as_float())
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Min,
+                EvaluationResult::as_float,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(f64::MIN))
     }
 
     fn max<T: ValueStore, U: CacheStore>(
@@ -184,13 +181,27 @@ impl IFloat for ConverterNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<f64> {
-        let raw_max = utils::max_from_nid(self.p_value, device, store, cx)?;
-        self.eval_formula_from(raw_max, device, store, cx)
-            .map(|value| value.as_float())
+        Ok(self
+            .conversion()
+            .bound(
+                utils::Bound::Max,
+                EvaluationResult::as_float,
+                device,
+                store,
+                cx,
+            )?
+            .unwrap_or(f64::MAX))
     }
 
-    fn inc_mode(&self, _: &impl NodeStore) -> Option<IncrementMode> {
-        None
+    fn inc_mode(&self, store: &impl NodeStore) -> Option<IncrementMode> {
+        if self.slope == Slope::Varying
+            || !self
+                .is_linear
+                .unwrap_or_else(|| utils::is_affine(&self.formula_from, &self.expressions))
+        {
+            return None;
+        }
+        utils::inc_mode_from_nid(self.p_value, store)
     }
 
     fn inc<T: ValueStore, U: CacheStore>(
@@ -199,19 +210,17 @@ impl IFloat for ConverterNode {
         store: &impl NodeStore,
         cx: &mut ValueCtxt<T, U>,
     ) -> GenApiResult<Option<f64>> {
-        let Some(raw_inc) = utils::inc_from_nid(self.p_value, device, store, cx)? else {
+        if self.inc_mode(store).is_none() {
+            return Ok(None);
+        }
+        let Some((a, b)) = self.conversion().adjacent_values(device, store, cx)? else {
             return Ok(None);
         };
-        let raw_min = expr_as_float(utils::min_from_nid(self.p_value, device, store, cx)?);
-        let raw_inc = expr_as_float(raw_inc);
-        let min_plus_inc = self
-            .eval_formula_from(raw_min + raw_inc, device, store, cx)?
-            .as_float();
-        let min = self
-            .eval_formula_from(raw_min, device, store, cx)?
-            .as_float();
-
-        Ok(Some(min_plus_inc - min))
+        let step = match (a, b) {
+            (EvaluationResult::Integer(a), EvaluationResult::Integer(b)) => a.abs_diff(b) as f64,
+            _ => (b.as_float() - a.as_float()).abs(),
+        };
+        Ok((step.is_finite() && step > 0.0).then_some(step))
     }
 
     fn representation(&self, _: &impl NodeStore) -> FloatRepresentation {
@@ -293,9 +302,10 @@ impl IFloat for ConverterNode {
 mod tests {
     use crate::{
         builder::GenApiBuilder,
+        interface::IncrementMode,
         prelude::{IFloat, IInteger},
         store::{DefaultCacheStore, DefaultNodeStore, DefaultValueStore, NodeStore},
-        Device, RegisterDescription, ValueCtxt,
+        Device, ValueCtxt,
     };
 
     struct DummyDevice;
@@ -318,9 +328,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_converter_min_max_inc_from_p_value() {
-        let xml = r#"
+    fn build(
+        nodes: &str,
+    ) -> (
+        DefaultNodeStore,
+        ValueCtxt<DefaultValueStore, DefaultCacheStore>,
+    ) {
+        let xml = format!(
+            r#"
         <RegisterDescription
           ModelName="CameleonModel"
           VendorName="CameleonVendor"
@@ -339,113 +354,203 @@ mod tests {
                 <pFeature>Converted</pFeature>
             </Category>
 
-            <Integer Name="Scale">
-                <Value>3</Value>
-            </Integer>
+            {nodes}
+        </RegisterDescription>"#
+        );
+        let builder: GenApiBuilder = GenApiBuilder::default();
+        let (_, store, cx) = builder.build(&xml).unwrap();
+        (store, cx)
+    }
 
-            <Integer Name="Raw">
-                <Value>10</Value>
-                <Min>10</Min>
-                <Max>20</Max>
-                <Inc>2</Inc>
-            </Integer>
+    const RAW: &str = r#"
+        <Integer Name="Raw">
+            <Value>10</Value><Min>10</Min><Max>20</Max><Inc>2</Inc>
+        </Integer>"#;
 
-            <Float Name="Alias">
-                <pValue>Raw</pValue>
-            </Float>
-
+    #[test]
+    fn converted_float_alias_inherits_integer_limits() {
+        let (store, mut cx) = build(&format!(
+            r#"
+            {RAW}
+            <Integer Name="Scale"><Value>3</Value></Integer>
+            <Float Name="Alias"><pValue>Raw</pValue></Float>
             <Converter Name="Converted">
                 <pVariable Name="Scale">Scale</pVariable>
                 <FormulaTo>(FROM - 5) / Scale</FormulaTo>
                 <FormulaFrom>TO * Scale + 5</FormulaFrom>
                 <pValue>Alias</pValue>
-             </Converter>
-        </RegisterDescription>
-        "#;
-
-        let (_, node_store, mut value_ctxt): (
-            RegisterDescription,
-            DefaultNodeStore,
-            ValueCtxt<DefaultValueStore, DefaultCacheStore>,
-        ) = GenApiBuilder::<DefaultNodeStore, DefaultValueStore, DefaultCacheStore>::default()
-            .build(&xml)
+            </Converter>"#
+        ));
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_ifloat_kind(&store)
             .unwrap();
-        let node_id = node_store.id_by_name("Converted").unwrap();
-        let node = node_id.expect_ifloat_kind(&node_store).unwrap();
-        let mut device = DummyDevice;
-
+        assert_eq!(node.min(&mut DummyDevice, &store, &mut cx).unwrap(), 35.0);
+        assert_eq!(node.max(&mut DummyDevice, &store, &mut cx).unwrap(), 65.0);
         assert_eq!(
-            node.min(&mut device, &node_store, &mut value_ctxt).unwrap(),
-            35.0
-        );
-        assert_eq!(
-            node.max(&mut device, &node_store, &mut value_ctxt).unwrap(),
-            65.0
-        );
-        assert_eq!(
-            node.inc(&mut device, &node_store, &mut value_ctxt).unwrap(),
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
             Some(6.0)
+        );
+        assert!(matches!(
+            node.inc_mode(&store),
+            Some(IncrementMode::FixedIncrement)
+        ));
+    }
+
+    #[test]
+    fn integer_bounds_follow_the_slope() {
+        for (formula, slope, min, max) in [
+            ("TO * 3 + 5", "Increasing", 35, 65),
+            ("5 - TO * 3", "Decreasing", -55, -25),
+            ("5 - TO * 3", "Automatic", -55, -25),
+        ] {
+            let (store, mut cx) = build(&format!(
+                r#"
+                {RAW}
+                <IntConverter Name="Converted">
+                    <FormulaTo>FROM</FormulaTo><FormulaFrom>{formula}</FormulaFrom>
+                    <pValue>Raw</pValue><Slope>{slope}</Slope>
+                </IntConverter>"#
+            ));
+            let node = store
+                .id_by_name("Converted")
+                .unwrap()
+                .expect_iinteger_kind(&store)
+                .unwrap();
+            assert_eq!(node.min(&mut DummyDevice, &store, &mut cx).unwrap(), min);
+            assert_eq!(node.max(&mut DummyDevice, &store, &mut cx).unwrap(), max);
+            assert_eq!(
+                node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+                Some(6)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_float_limits_override_the_source() {
+        let (store, mut cx) = build(&format!(
+            r#"
+            {RAW}
+            <Float Name="Alias">
+                <pValue>Raw</pValue><Min>12</Min><Max>16</Max><Inc>4</Inc>
+            </Float>
+            <Converter Name="Converted">
+                <FormulaTo>20 - FROM</FormulaTo><FormulaFrom>20 - TO</FormulaFrom>
+                <pValue>Alias</pValue>
+            </Converter>"#
+        ));
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_ifloat_kind(&store)
+            .unwrap();
+        assert_eq!(node.min(&mut DummyDevice, &store, &mut cx).unwrap(), 4.0);
+        assert_eq!(node.max(&mut DummyDevice, &store, &mut cx).unwrap(), 8.0);
+        assert_eq!(
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(4.0)
         );
     }
 
     #[test]
-    fn test_int_converter_min_max_inc_from_p_value() {
-        let xml = r#"
-        <RegisterDescription
-          ModelName="CameleonModel"
-          VendorName="CameleonVendor"
-          StandardNameSpace="None"
-          SchemaMajorVersion="1"
-          SchemaMinorVersion="1"
-          SchemaSubMinorVersion="0"
-          MajorVersion="1"
-          MinorVersion="0"
-          SubMinorVersion="0"
-          ProductGuid="01234567-0123-0123-0123-0123456789ab"
-          VersionGuid="76543210-3210-3210-3210-ba9876543210"
-          xmlns="http://www.genicam.org/GenApi/Version_1_0">
-
-            <Category Name="Root" NameSpace="Standard">
-                <pFeature>Converted</pFeature>
-            </Category>
-
-            <Integer Name="Raw">
-                <Value>10</Value>
-                <Min>10</Min>
-                <Max>20</Max>
-                <Inc>2</Inc>
-            </Integer>
-
+    fn integer_conversion_preserves_fractional_input_steps() {
+        let (store, mut cx) = build(
+            r#"
+            <Float Name="Raw">
+                <Value>1.5</Value><Min>1.5</Min><Max>4.5</Max><Inc>0.5</Inc>
+            </Float>
             <IntConverter Name="Converted">
-                <FormulaTo>(FROM - 5) / 3</FormulaTo>
-                <FormulaFrom>TO * 3 + 5</FormulaFrom>
+                <FormulaTo>FROM / 2</FormulaTo><FormulaFrom>TO * 2</FormulaFrom>
                 <pValue>Raw</pValue>
-             </IntConverter>
-        </RegisterDescription>
-        "#;
-
-        let (_, node_store, mut value_ctxt): (
-            RegisterDescription,
-            DefaultNodeStore,
-            ValueCtxt<DefaultValueStore, DefaultCacheStore>,
-        ) = GenApiBuilder::<DefaultNodeStore, DefaultValueStore, DefaultCacheStore>::default()
-            .build(&xml)
+            </IntConverter>"#,
+        );
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_iinteger_kind(&store)
             .unwrap();
-        let node_id = node_store.id_by_name("Converted").unwrap();
-        let node = node_id.expect_iinteger_kind(&node_store).unwrap();
-        let mut device = DummyDevice;
+        assert_eq!(
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(1)
+        );
+    }
 
+    #[test]
+    fn unbounded_integer_can_be_negated() {
+        let (store, mut cx) = build(
+            r#"
+            <Integer Name="Raw"><Value>10</Value></Integer>
+            <IntConverter Name="Converted">
+                <FormulaTo>-FROM</FormulaTo><FormulaFrom>-TO</FormulaFrom>
+                <pValue>Raw</pValue>
+            </IntConverter>"#,
+        );
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_iinteger_kind(&store)
+            .unwrap();
         assert_eq!(
-            node.min(&mut device, &node_store, &mut value_ctxt).unwrap(),
-            35
+            node.max(&mut DummyDevice, &store, &mut cx).unwrap(),
+            i64::MAX
         );
         assert_eq!(
-            node.max(&mut device, &node_store, &mut value_ctxt).unwrap(),
-            65
+            node.inc(&mut DummyDevice, &store, &mut cx).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn no_fixed_step_for_nonlinear_conversions_or_continuous_sources() {
+        for (formula, source, linear) in [
+            ("TO * TO", "Raw", ""),
+            ("TO", "Raw", "<IsLinear>No</IsLinear>"),
+            ("TO", "Continuous", "<IsLinear>Yes</IsLinear>"),
+        ] {
+            let (store, mut cx) = build(&format!(
+                r#"
+                {RAW}
+                <Float Name="Continuous"><Value>1.0</Value></Float>
+                <Converter Name="Converted">
+                    <FormulaTo>FROM</FormulaTo><FormulaFrom>{formula}</FormulaFrom>
+                    <pValue>{source}</pValue>{linear}
+                </Converter>"#
+            ));
+            let node = store
+                .id_by_name("Converted")
+                .unwrap()
+                .expect_ifloat_kind(&store)
+                .unwrap();
+            assert!(node.inc_mode(&store).is_none());
+            assert_eq!(node.inc(&mut DummyDevice, &store, &mut cx).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn no_fixed_step_for_a_varying_slope() {
+        let (store, mut cx) = build(&format!(
+            r#"
+            {RAW}
+            <Converter Name="Converted">
+                <FormulaTo>FROM</FormulaTo><FormulaFrom>(TO - 15) * (TO - 15)</FormulaFrom>
+                <pValue>Raw</pValue><Slope>Varying</Slope>
+            </Converter>"#
+        ));
+        let node = store
+            .id_by_name("Converted")
+            .unwrap()
+            .expect_ifloat_kind(&store)
+            .unwrap();
+        assert_eq!(
+            node.min(&mut DummyDevice, &store, &mut cx).unwrap(),
+            f64::MIN
         );
         assert_eq!(
-            node.inc(&mut device, &node_store, &mut value_ctxt).unwrap(),
-            Some(6)
+            node.max(&mut DummyDevice, &store, &mut cx).unwrap(),
+            f64::MAX
         );
+        assert_eq!(node.inc(&mut DummyDevice, &store, &mut cx).unwrap(), None);
+        assert!(node.inc_mode(&store).is_none());
     }
 }
