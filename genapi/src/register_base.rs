@@ -132,8 +132,12 @@ impl RegisterBase {
             .expect_iport_kind(store)?
             .write(address, buf, device, store, cx)?;
 
-        if self.cacheable == CachingMode::WriteThrough {
-            cx.cache_data(nid, address, length, buf);
+        // Both typed setters and raw IRegister writes reach this point.
+        cx.invalidate_cache_by(nid);
+        match self.cacheable {
+            CachingMode::WriteThrough => cx.cache_data(nid, address, length, buf),
+            CachingMode::WriteAround => cx.invalidate_cache_of(nid),
+            CachingMode::NoCache => {}
         }
         Ok(())
     }
