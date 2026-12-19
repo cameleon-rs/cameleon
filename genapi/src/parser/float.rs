@@ -114,7 +114,7 @@ mod test {
         let (node, _, value_builder, _): (FloatNode, _, _, _) = parse_default(xml);
 
         assert!(node.streamable());
-        assert!(matches! {node.value_kind(), ValueKind::Value(_)});
+        assert!(matches!(node.value_kind(), ValueKind::Value(_)));
         let min_value = value_builder
             .float_value(node.min_elem().imm().unwrap())
             .unwrap();
