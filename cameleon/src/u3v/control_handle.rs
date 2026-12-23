@@ -253,7 +253,14 @@ impl ControlHandle {
                 .recv(&mut self.buffer, self.config.timeout_duration)?;
 
             let ack = ack::AckPacket::parse(&self.buffer[0..recv_len])?;
-            self.verify_ack(&ack)?;
+            if let Err(e) = self.verify_ack(&ack) {
+                // An error status is still the answer to this command, so its id is used up.
+                // Some devices repeat that answer when the next command has the same id.
+                if ack.request_id() == self.next_req_id {
+                    self.next_req_id = self.next_req_id.wrapping_add(1);
+                }
+                return Err(e);
+            }
 
             // Retry up to retry count.
             if ack.scd_kind() == ack::ScdKind::Pending {
@@ -385,6 +392,10 @@ impl DeviceControl for ControlHandle {
 
             let cmd = cmd::ReadMem::new(address, read_len);
             let ack: ack::ReadMem = unwrap_or_log!(self.send_cmd(cmd));
+            if ack.data.len() != buf_chunk.len() {
+                let err_msg = "read mem failed: read length mismatch";
+                return Err(ControlError::Io(DeviceIoError::msg(err_msg)));
+            }
             buf_chunk.copy_from_slice(ack.data);
             address += read_len as u64;
         }
